@@ -430,9 +430,6 @@ cleanup() {
     log "Cleanup completed"
 }
 
-trap cleanup EXIT
-trap 'exit 0' TERM INT HUP
-
 # =========================================
 # Special command for docker-firewall
 # =========================================
@@ -441,6 +438,9 @@ if [ "${1:-}" = "--firewall-rehook" ]; then
     docker_rehook
     exit 0
 fi
+
+trap cleanup EXIT
+trap 'exit 0' TERM INT HUP
 
 # =========================================
 # Main
