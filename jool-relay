@@ -1,0 +1,20 @@
+#!/sbin/openrc-run
+
+name="Jool IPv4-to-IPv6 Relay"
+description="Generic IPv4-to-IPv6 relay using Jool SIIT"
+
+command="/usr/local/bin/jool-relay-daemon.sh"
+supervisor="supervise-daemon"
+
+extra_commands="rehook"
+
+depend() {
+    need net
+    after firewall nftables docker docker-firewall
+}
+
+rehook() {
+    ebegin "Restoring jool-relay Docker firewall integration"
+    "$command" --firewall-rehook
+    eend $?
+}
