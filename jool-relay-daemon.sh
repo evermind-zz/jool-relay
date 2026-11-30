@@ -152,7 +152,7 @@ table inet filter {
         # Allow established/related return traffic (reply packets use dynamic ports)
         ct state established,related accept
 
-        # Inbound: EXT_IF -> veth-host
+        # Inbound IPv4: EXT_IF -> veth-host (DNAT'd traffic to Jool namespace)
 EOF
 
     for port in $UDP_PORTS; do
@@ -169,7 +169,7 @@ EOF
 
     cat >> "$NFT_FRAGMENT" <<EOF
 
-        # Outbound: veth-host -> EXT_IF
+        # Outbound IPv4: veth-host -> EXT_IF (SNAT'd return traffic from Jool)
 EOF
 
     for port in $UDP_PORTS; do
@@ -185,6 +185,12 @@ EOF
     done
 
     cat >> "$NFT_FRAGMENT" <<EOF
+
+        # Inbound IPv6: EXT_IF -> veth-host (return traffic to relay's IPv6)
+        iifname "$EXT_IF" oifname "$VETH_HOST" ip6 daddr $VPS_RELAY_V6 accept
+
+        # Outbound IPv6: veth-host -> EXT_IF (outbound from relay's IPv6)
+        iifname "$VETH_HOST" oifname "$EXT_IF" ip6 saddr $VPS_RELAY_V6 accept
     }
 
     chain forward {
@@ -228,14 +234,25 @@ setup_nft_firewall() {
     nft list chain inet filter forward >/dev/null 2>&1 ||
         die "inet filter forward chain missing"
 
+    # Get EXT_IF public IPv4 for DNAT matching (more reliable than iifname)
+    EXT_IF_IP=$(ip -4 addr show "$EXT_IF" scope global 2>/dev/null |
+        awk '/inet / {print $2}' | cut -d/ -f1 | head -1)
+    if [ -z "$EXT_IF_IP" ]; then
+        log "WARNING: Could not determine EXT_IF IPv4, DNAT will match on port only"
+        EXT_IF_MATCH=""
+    else
+        EXT_IF_MATCH="ip daddr $EXT_IF_IP"
+        log "DNAT will match on EXT_IF IP: $EXT_IF_IP"
+    fi
+
     # NAT table for DNAT/SNAT
     nft add table ip jool_relay 2>/dev/null || true
 
     nft add chain ip jool_relay prerouting \
-        '{ type nat hook prerouting priority dstnat; policy accept; }' 2>/dev/null || true
+        '{ type nat hook prerouting priority -150; policy accept; }' 2>/dev/null || true
 
     nft add chain ip jool_relay postrouting \
-        '{ type nat hook postrouting priority srcnat; policy accept; }' 2>/dev/null || true
+        '{ type nat hook postrouting priority 150; policy accept; }' 2>/dev/null || true
 
     # Flush existing NAT rules (idempotent)
     nft flush chain ip jool_relay prerouting 2>/dev/null || true
@@ -243,9 +260,15 @@ setup_nft_firewall() {
 
     # UDP NAT
     for port in $UDP_PORTS; do
-        nft add rule ip jool_relay prerouting \
-            iifname "$EXT_IF" udp dport "$port" \
-            dnat to "$DUMMY_TARGET_V4"
+        if [ -n "$EXT_IF_MATCH" ]; then
+            nft add rule ip jool_relay prerouting \
+                $EXT_IF_MATCH udp dport "$port" \
+                dnat to "$DUMMY_TARGET_V4"
+        else
+            nft add rule ip jool_relay prerouting \
+                udp dport "$port" \
+                dnat to "$DUMMY_TARGET_V4"
+        fi
 
         nft add rule ip jool_relay postrouting \
             ip daddr "$DUMMY_TARGET_V4" udp dport "$port" \
@@ -254,9 +277,15 @@ setup_nft_firewall() {
 
     # TCP NAT
     for port in $TCP_PORTS; do
-        nft add rule ip jool_relay prerouting \
-            iifname "$EXT_IF" tcp dport "$port" \
-            dnat to "$DUMMY_TARGET_V4"
+        if [ -n "$EXT_IF_MATCH" ]; then
+            nft add rule ip jool_relay prerouting \
+                $EXT_IF_MATCH tcp dport "$port" \
+                dnat to "$DUMMY_TARGET_V4"
+        else
+            nft add rule ip jool_relay prerouting \
+                tcp dport "$port" \
+                dnat to "$DUMMY_TARGET_V4"
+        fi
 
         nft add rule ip jool_relay postrouting \
             ip daddr "$DUMMY_TARGET_V4" tcp dport "$port" \
