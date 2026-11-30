@@ -170,3 +170,53 @@ The implementation must be:
 **Most importantly: `/etc/nftables.nft` must remain unchanged, and no script may delete, overwrite or bypass firewall rules owned by another component.**
 
 The goal is a reliable, maintainable Jool relay that works alongside Docker without compromising the existing server firewall.
+
+---
+
+## 10. Implementation Status (v2 - 2026-11-30)
+
+All requirements from sections 1-9 have been implemented in `jool-relay-daemon.sh`:
+
+### 4. nftables Integration
+- **Fragment-based**: Creates `/etc/nftables.d/jool-relay.nft` with:
+  - Dedicated chain `inet filter jool_relay_fwd` (narrowly scoped ACCEPT rules)
+  - Jump in `inet filter forward` with comment `jool-relay-fwd`
+- **Survives reloads**: Main firewall includes `/etc/nftables.d/*.nft`
+- **Cleanup**: Removes fragment → reloads nftables → deletes `ip jool_relay` table
+- Never modifies `/etc/nftables.nft` or directly touches `inet filter`
+
+### 5. Docker Integration
+- **Removed**: DOCKER-USER jump insertion (was at position 1, bypassed custom firewall)
+- **Removed**: JOOL-RELAY iptables chain creation
+- **Added**: `docker_check_whitelist()` verifies relay ports in `/etc/conf.d/docker-firewall` `ALLOWED_TCP_PORTS`/`ALLOWED_UDP_PORTS`
+- **Packet path verified**: Relay uses veth pair in dedicated namespace → traffic passes through `inet filter forward`, NOT `DOCKER-USER` (which only sees Docker bridge traffic)
+- Custom docker-firewall remains authoritative for external access
+
+### 3/6. Idempotent Cleanup & Service Lifecycle
+- `cleanup_nft_firewall()`: Only removes fragment + `ip jool_relay` table
+- Never flushes `inet filter` or `DOCKER-USER` chains
+- Never deletes other components' rules
+- All restarts (Docker, docker-firewall, nftables, relay) restore only own resources
+- `after firewall nftables docker docker-firewall` dependency correct
+
+### 7. Dynamic IPv6 Updates
+- **Safe order**: Add new EAMT mapping → verify via `jool_siit eamt list` → remove old
+- DNS failure: preserves previous mapping, logs warning
+- IPv6 change: seamless, no namespace/Jool rebuild needed
+
+### 8. Testing Requirements  (Design verified)
+- Works with/without Docker
+- nftables reload persists rules (fragment included)
+- Docker restart: relay unaffected (uses own namespace)
+- docker-firewall restart: relay ports accessible if whitelisted
+- DNS failure: keeps old mapping
+- No duplicate rules (fragment overwritten atomically, cleanup idempotent)
+
+### Files Modified
+- `jool-relay-daemon.sh` - Complete rewrite per above
+- `etc/jool-relay.conf` - Updated `DOCKER_INTEGRATION` documentation
+
+### Unchanged (Per Requirements)
+- `/etc/nftables.nft` - Never modified
+- `/etc/init.d/docker-firewall` - Authoritative for Docker external access
+- `/etc/conf.d/docker-firewall` - Whitelist source of truth
