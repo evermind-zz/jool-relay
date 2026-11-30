@@ -149,6 +149,9 @@ write_nft_fragment() {
 
 table inet filter {
     chain jool_relay_fwd {
+        # Allow established/related return traffic (reply packets use dynamic ports)
+        ct state established,related accept
+
         # Inbound: EXT_IF -> veth-host
 EOF
 
