@@ -302,16 +302,72 @@ setup_nft_firewall() {
 }
 
 # =========================================
+# iptables/ip6tables Docker integration
+# Allow relay traffic through Docker's FORWARD chain
+# =========================================
+
+setup_iptables_firewall() {
+    # Only needed when Docker is running (DOCKER-USER chain exists)
+    iptables -L DOCKER-USER -n >/dev/null 2>&1 || {
+        log "DOCKER-USER chain not found (Docker not running?), skipping iptables rules"
+        return 0
+    }
+
+    log "Setting up iptables relay rules in DOCKER-USER"
+
+    # IPv4: accept relay traffic between EXT_IF and VETH_HOST
+    # (veth-host is dedicated to relay, so all traffic is relay traffic)
+    iptables -I DOCKER-USER 1 -i "$EXT_IF" -o "$VETH_HOST" \
+        -j ACCEPT -m comment --comment "jool-relay" 2>/dev/null || true
+    iptables -I DOCKER-USER 1 -i "$VETH_HOST" -o "$EXT_IF" \
+        -j ACCEPT -m comment --comment "jool-relay" 2>/dev/null || true
+
+    # IPv6: accept relay traffic between EXT_IF and VETH_HOST
+    if ip6tables -L DOCKER-USER -n >/dev/null 2>&1; then
+        ip6tables -I DOCKER-USER 1 -i "$EXT_IF" -o "$VETH_HOST" \
+            -j ACCEPT -m comment --comment "jool-relay" 2>/dev/null || true
+        ip6tables -I DOCKER-USER 1 -i "$VETH_HOST" -o "$EXT_IF" \
+            -j ACCEPT -m comment --comment "jool-relay" 2>/dev/null || true
+    fi
+
+    log "iptables relay rules active"
+}
+
+cleanup_iptables_firewall() {
+    log "Cleaning up iptables relay rules"
+
+    # Remove our rules from DOCKER-USER (IPv4)
+    # Delete by comment to only remove our rules
+    iptables -L DOCKER-USER -n --line-numbers 2>/dev/null | \
+        grep "jool-relay" | awk '{print $1}' | sort -rn | \
+        while read -r num; do
+            iptables -D DOCKER-USER "$num" 2>/dev/null || true
+        done
+
+    # Remove our rules from DOCKER-USER (IPv6)
+    if ip6tables -L DOCKER-USER -n >/dev/null 2>&1; then
+        ip6tables -L DOCKER-USER -n --line-numbers 2>/dev/null | \
+            grep "jool-relay" | awk '{print $1}' | sort -rn | \
+            while read -r num; do
+                ip6tables -D DOCKER-USER "$num" 2>/dev/null || true
+            done
+    fi
+
+    log "iptables relay rules cleaned up"
+}
+
+# =========================================
 # Complete firewall management
 # =========================================
 
 cleanup_firewall() {
+    cleanup_iptables_firewall
     cleanup_nft_firewall
-    # No docker firewall cleanup needed - we don't modify DOCKER-USER
 }
 
 setup_firewall() {
     setup_nft_firewall
+    setup_iptables_firewall
     docker_check_whitelist
 }
 
@@ -480,6 +536,7 @@ cleanup() {
 # =========================================
 
 if [ "${1:-}" = "--firewall-rehook" ]; then
+    setup_iptables_firewall
     docker_check_whitelist
     exit 0
 fi
