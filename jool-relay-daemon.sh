@@ -26,6 +26,8 @@ CONFIG_FILE="/etc/jool-relay.conf"
 VETH_HOST="veth-host"
 VETH_NS="veth-ns"
 
+NFT_FRAGMENT="/etc/nftables.d/jool-relay.nft"
+
 CURRENT_IPV6=""
 
 log() {
@@ -77,139 +79,167 @@ validate_config() {
 }
 
 # =========================================
-# Docker integration
+# Docker integration - verify whitelist only
 # =========================================
 
 docker_available() {
     [ "$DOCKER_INTEGRATION" != "no" ] || return 1
 
-    command -v iptables >/dev/null 2>&1 || return 1
-    iptables -w -nL DOCKER-USER >/dev/null 2>&1
+    command -v docker >/dev/null 2>&1 || return 1
+    docker info >/dev/null 2>&1 || return 1
 }
 
-docker_rehook() {
-    [ "$DOCKER_INTEGRATION" != "no" ] || return 0
+docker_check_whitelist() {
+    if ! docker_available; then
+        if [ "$DOCKER_INTEGRATION" = "yes" ]; then
+            log "WARNING: Docker integration enabled but Docker not running"
+        else
+            log "Docker not running, skipping whitelist check"
+        fi
+        return 0
+    fi
 
-    iptables -w -nL DOCKER-USER >/dev/null 2>&1 || return 0
-    iptables -w -nL JOOL-RELAY >/dev/null 2>&1 || return 0
-
-    while iptables -w -C DOCKER-USER \
-        -m comment --comment "jool-relay-jump" \
-        -j JOOL-RELAY >/dev/null 2>&1; do
-
-        iptables -w -D DOCKER-USER \
-            -m comment --comment "jool-relay-jump" \
-            -j JOOL-RELAY
-    done
-
-    iptables -w -I DOCKER-USER 1 \
-        -m comment --comment "jool-relay-jump" \
-        -j JOOL-RELAY
-
-    return 0
-}
-
-setup_docker_firewall() {
-    docker_available || {
-        log "Docker integration not active"
+    DOCKER_CONF="/etc/conf.d/docker-firewall"
+    [ -r "$DOCKER_CONF" ] || {
+        log "WARNING: Docker firewall config not found at $DOCKER_CONF"
         return 0
     }
 
-    iptables -w -N JOOL-RELAY 2>/dev/null ||
-        iptables -w -F JOOL-RELAY
+    . "$DOCKER_CONF"
+
+    # Build list of relay ports
+    relay_ports=""
+    for port in $TCP_PORTS; do
+        relay_ports="$relay_ports $port"
+    done
+    for port in $UDP_PORTS; do
+        relay_ports="$relay_ports $port"
+    done
+
+    missing_ports=""
+    for port in $relay_ports; do
+        found=0
+        case ",$ALLOWED_TCP_PORTS," in
+            *",$port,"*) found=1 ;;
+        esac
+        case ",$ALLOWED_UDP_PORTS," in
+            *",$port,"*) found=1 ;;
+        esac
+        [ $found -eq 0 ] && missing_ports="$missing_ports $port"
+    done
+
+    if [ -n "$missing_ports" ]; then
+        log "WARNING: Relay ports not whitelisted in docker-firewall:$missing_ports"
+        log "Add them to ALLOWED_TCP_PORTS / ALLOWED_UDP_PORTS in $DOCKER_CONF"
+        log "Then restart docker-firewall: rc-service docker-firewall restart"
+    else
+        log "Docker firewall whitelist verified for relay ports"
+    fi
+}
+
+# =========================================
+# nftables - fragment-based integration
+# =========================================
+
+write_nft_fragment() {
+    cat > "$NFT_FRAGMENT" <<EOF
+#!/usr/sbin/nft -f
+# jool-relay forwarding rules - managed by jool-relay service
+# DO NOT EDIT MANUALLY - changes will be overwritten
+
+table inet filter {
+    chain jool_relay_fwd {
+        # Inbound: EXT_IF -> veth-host
+EOF
 
     for port in $UDP_PORTS; do
-        iptables -w -A JOOL-RELAY \
-            -i "$EXT_IF" -o "$VETH_HOST" \
-            -p udp --dport "$port" -j ACCEPT
-
-        iptables -w -A JOOL-RELAY \
-            -i "$VETH_HOST" -o "$EXT_IF" \
-            -p udp --sport "$port" -j ACCEPT
+        cat >> "$NFT_FRAGMENT" <<EOF
+        iifname "$EXT_IF" oifname "$VETH_HOST" udp dport $port accept
+EOF
     done
 
     for port in $TCP_PORTS; do
-        iptables -w -A JOOL-RELAY \
-            -i "$EXT_IF" -o "$VETH_HOST" \
-            -p tcp --dport "$port" -j ACCEPT
-
-        iptables -w -A JOOL-RELAY \
-            -i "$VETH_HOST" -o "$EXT_IF" \
-            -p tcp --sport "$port" -j ACCEPT
+        cat >> "$NFT_FRAGMENT" <<EOF
+        iifname "$EXT_IF" oifname "$VETH_HOST" tcp dport $port accept
+EOF
     done
 
-    iptables -w -A JOOL-RELAY -j RETURN
+    cat >> "$NFT_FRAGMENT" <<EOF
 
-    docker_rehook
+        # Outbound: veth-host -> EXT_IF
+EOF
 
-    log "Docker integration active"
-}
-
-cleanup_docker_firewall() {
-    command -v iptables >/dev/null 2>&1 || return 0
-
-    while iptables -w -C DOCKER-USER \
-        -m comment --comment "jool-relay-jump" \
-        -j JOOL-RELAY >/dev/null 2>&1; do
-
-        iptables -w -D DOCKER-USER \
-            -m comment --comment "jool-relay-jump" \
-            -j JOOL-RELAY
+    for port in $UDP_PORTS; do
+        cat >> "$NFT_FRAGMENT" <<EOF
+        iifname "$VETH_HOST" oifname "$EXT_IF" udp sport $port accept
+EOF
     done
 
-    iptables -w -F JOOL-RELAY 2>/dev/null || true
-    iptables -w -X JOOL-RELAY 2>/dev/null || true
+    for port in $TCP_PORTS; do
+        cat >> "$NFT_FRAGMENT" <<EOF
+        iifname "$VETH_HOST" oifname "$EXT_IF" tcp sport $port accept
+EOF
+    done
+
+    cat >> "$NFT_FRAGMENT" <<EOF
+    }
+
+    chain forward {
+        jump jool_relay_fwd comment "jool-relay-fwd"
+    }
+}
+EOF
 }
 
-# =========================================
-# nftables
-# =========================================
+remove_nft_fragment() {
+    [ -f "$NFT_FRAGMENT" ] && rm -f "$NFT_FRAGMENT"
+}
+
+reload_nftables() {
+    nft -f /etc/nftables.nft 2>/dev/null || {
+        log "WARNING: nftables reload failed, rules may not be active"
+        return 1
+    }
+    return 0
+}
 
 cleanup_nft_firewall() {
+    log "Cleaning up nftables firewall"
 
-    # Remove our jump from inet filter forward
-    if nft list chain inet filter forward >/dev/null 2>&1; then
-        while :; do
-            handle=$(
-                nft -a list chain inet filter forward 2>/dev/null |
-                sed -n '/comment "jool-relay-jump"/s/.*# handle //p' |
-                head -n 1
-            )
+    # Remove our fragment
+    remove_nft_fragment
 
-            [ -n "$handle" ] || break
+    # Reload nftables to remove the jump and chain
+    reload_nftables
 
-            nft delete rule inet filter forward \
-                handle "$handle" 2>/dev/null || break
-        done
-    fi
-
-    # Remove only our own chain
-    if nft list chain inet filter JOOL_RELAY >/dev/null 2>&1; then
-        nft flush chain inet filter JOOL_RELAY 2>/dev/null || true
-        nft delete chain inet filter JOOL_RELAY 2>/dev/null || true
-    fi
-
-    # Our dedicated NAT table
+    # Our dedicated NAT table (always safe to remove)
     nft delete table ip jool_relay 2>/dev/null || true
+
+    log "nftables firewall cleaned up"
 }
 
 setup_nft_firewall() {
+    log "Setting up nftables firewall"
 
+    # Ensure inet filter forward chain exists
     nft list chain inet filter forward >/dev/null 2>&1 ||
         die "inet filter forward chain missing"
 
-    # NAT table
-    nft add table ip jool_relay
+    # NAT table for DNAT/SNAT
+    nft add table ip jool_relay 2>/dev/null || true
 
     nft add chain ip jool_relay prerouting \
-        '{ type nat hook prerouting priority dstnat; policy accept; }'
+        '{ type nat hook prerouting priority dstnat; policy accept; }' 2>/dev/null || true
 
     nft add chain ip jool_relay postrouting \
-        '{ type nat hook postrouting priority srcnat; policy accept; }'
+        '{ type nat hook postrouting priority srcnat; policy accept; }' 2>/dev/null || true
+
+    # Flush existing NAT rules (idempotent)
+    nft flush chain ip jool_relay prerouting 2>/dev/null || true
+    nft flush chain ip jool_relay postrouting 2>/dev/null || true
 
     # UDP NAT
     for port in $UDP_PORTS; do
-
         nft add rule ip jool_relay prerouting \
             iifname "$EXT_IF" udp dport "$port" \
             dnat to "$DUMMY_TARGET_V4"
@@ -221,7 +251,6 @@ setup_nft_firewall() {
 
     # TCP NAT
     for port in $TCP_PORTS; do
-
         nft add rule ip jool_relay prerouting \
             iifname "$EXT_IF" tcp dport "$port" \
             dnat to "$DUMMY_TARGET_V4"
@@ -231,34 +260,11 @@ setup_nft_firewall() {
             snat to "$DUMMY_SOURCE_V4"
     done
 
-    # Dedicated forwarding chain inside existing inet filter table
-    nft add chain inet filter JOOL_RELAY
+    # Write forwarding fragment
+    write_nft_fragment
 
-    for port in $UDP_PORTS; do
-
-        nft add rule inet filter JOOL_RELAY \
-            iifname "$EXT_IF" oifname "$VETH_HOST" \
-            udp dport "$port" accept
-
-        nft add rule inet filter JOOL_RELAY \
-            iifname "$VETH_HOST" oifname "$EXT_IF" \
-            udp sport "$port" accept
-    done
-
-    for port in $TCP_PORTS; do
-
-        nft add rule inet filter JOOL_RELAY \
-            iifname "$EXT_IF" oifname "$VETH_HOST" \
-            tcp dport "$port" accept
-
-        nft add rule inet filter JOOL_RELAY \
-            iifname "$VETH_HOST" oifname "$EXT_IF" \
-            tcp sport "$port" accept
-    done
-
-    # Insert before existing firewall rules
-    nft insert rule inet filter forward \
-        jump JOOL_RELAY comment "jool-relay-jump"
+    # Reload nftables to apply fragment
+    reload_nftables || die "Failed to reload nftables"
 
     log "nftables firewall active"
 }
@@ -269,12 +275,12 @@ setup_nft_firewall() {
 
 cleanup_firewall() {
     cleanup_nft_firewall
-    cleanup_docker_firewall
+    # No docker firewall cleanup needed - we don't modify DOCKER-USER
 }
 
 setup_firewall() {
     setup_nft_firewall
-    setup_docker_firewall
+    docker_check_whitelist
 }
 
 # =========================================
@@ -282,6 +288,7 @@ setup_firewall() {
 # =========================================
 
 cleanup_namespace() {
+    log "Cleaning up namespace"
 
     ip -6 neigh del proxy "$VPS_RELAY_V6" \
         dev "$EXT_IF" 2>/dev/null || true
@@ -302,6 +309,7 @@ cleanup_namespace() {
 }
 
 setup_namespace() {
+    log "Setting up namespace"
 
     ip netns del "$NS" 2>/dev/null || true
     ip link del "$VETH_HOST" 2>/dev/null || true
@@ -386,30 +394,35 @@ resolve_ipv6() {
 }
 
 update_mapping() {
-
     NEW_IPV6="$1"
 
     [ -n "$NEW_IPV6" ] || return 1
 
-    if [ -n "$CURRENT_IPV6" ]; then
-        ip netns exec "$NS" \
-            jool_siit -i "$INSTANCE" eamt remove \
-            "$DUMMY_TARGET_V4" "$CURRENT_IPV6" ||
-            return 1
-    fi
-
+    # Add new mapping first
     if ! ip netns exec "$NS" \
         jool_siit -i "$INSTANCE" eamt add \
         "$DUMMY_TARGET_V4" "$NEW_IPV6"; then
 
-        # Restore previous mapping if possible
-        if [ -n "$CURRENT_IPV6" ]; then
-            ip netns exec "$NS" \
-                jool_siit -i "$INSTANCE" eamt add \
-                "$DUMMY_TARGET_V4" "$CURRENT_IPV6" || true
-        fi
-
+        log "Failed to add new EAMT mapping for $NEW_IPV6"
         return 1
+    fi
+
+    # Verify new mapping exists
+    if ! ip netns exec "$NS" \
+        jool_siit -i "$INSTANCE" eamt list | grep -q "$DUMMY_TARGET_V4 $NEW_IPV6"; then
+        log "New EAMT mapping verification failed for $NEW_IPV6"
+        # Try to remove the failed mapping
+        ip netns exec "$NS" \
+            jool_siit -i "$INSTANCE" eamt remove \
+            "$DUMMY_TARGET_V4" "$NEW_IPV6" 2>/dev/null || true
+        return 1
+    fi
+
+    # Remove old mapping if it exists
+    if [ -n "$CURRENT_IPV6" ] && [ "$CURRENT_IPV6" != "$NEW_IPV6" ]; then
+        ip netns exec "$NS" \
+            jool_siit -i "$INSTANCE" eamt remove \
+            "$DUMMY_TARGET_V4" "$CURRENT_IPV6" 2>/dev/null || true
     fi
 
     CURRENT_IPV6="$NEW_IPV6"
@@ -431,11 +444,11 @@ cleanup() {
 }
 
 # =========================================
-# Special command for docker-firewall
+# Special command for docker-firewall rehook
 # =========================================
 
 if [ "${1:-}" = "--firewall-rehook" ]; then
-    docker_rehook
+    docker_check_whitelist
     exit 0
 fi
 
@@ -491,4 +504,3 @@ while :; do
             log "EAMT update failed, retaining previous mapping"
     fi
 done
-
