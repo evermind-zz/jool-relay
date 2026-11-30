@@ -192,7 +192,7 @@ EOF
 }
 
 remove_nft_fragment() {
-    [ -f "$NFT_FRAGMENT" ] && rm -f "$NFT_FRAGMENT"
+    rm -f "$NFT_FRAGMENT"
 }
 
 reload_nftables() {
@@ -409,7 +409,7 @@ update_mapping() {
 
     # Verify new mapping exists
     if ! ip netns exec "$NS" \
-        jool_siit -i "$INSTANCE" eamt list | grep -q "$DUMMY_TARGET_V4 $NEW_IPV6"; then
+        jool_siit -i "$INSTANCE" eamt display --csv --no-headers | grep -q "^$NEW_IPV6/128,$DUMMY_TARGET_V4/32$"; then
         log "New EAMT mapping verification failed for $NEW_IPV6"
         # Try to remove the failed mapping
         ip netns exec "$NS" \
